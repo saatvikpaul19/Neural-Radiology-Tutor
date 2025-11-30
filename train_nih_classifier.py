@@ -1,4 +1,3 @@
-
 import os
 import numpy as np
 import pandas as pd
@@ -16,8 +15,9 @@ from config import (
 from utils import seed_everything
 from nih_prepare import build_nih_labels
 from nih_dataset import make_nih_loaders
-from model import RadiologyEncoder        
+from model import RadiologyEncoder
 from metrics import compute_multilabel_metrics
+
 
 def print_epoch_progress(epoch: int, num_epochs: int):
     pct = int(epoch * 100 / num_epochs)
@@ -25,6 +25,7 @@ def print_epoch_progress(epoch: int, num_epochs: int):
     filled = int(bar_len * pct / 100)
     bar = "#" * filled + "-" * (bar_len - filled)
     print(f"[{bar}] {pct:3d}%  (epoch {epoch}/{num_epochs})")
+
 
 class NIHClassifier(nn.Module):
     def __init__(self, embed_dim: int, num_labels: int):
@@ -78,12 +79,14 @@ def main():
     VAL_SIZE = 0.1
     TEST_SIZE = 0.1
 
-    (train_loader,
-     val_loader,
-     test_loader,
-     train_df,
-     val_df,
-     test_df) = make_nih_loaders(
+    (
+        train_loader,
+        val_loader,
+        test_loader,
+        train_df,
+        val_df,
+        test_df,
+    ) = make_nih_loaders(
         batch_size=BATCH_SIZE,
         val_size=VAL_SIZE,
         test_size=TEST_SIZE,
@@ -97,9 +100,9 @@ def main():
     IU_CKPT_PATH = "checkpoints/best_multitask.pt"
 
     if os.path.exists(IU_CKPT_PATH):
-        print(f"[TRANSFER] Loading IU multitask checkpoint from: {IU_CKPT_PATH}")
+        print(f"[EVAL] Loading IU multitask checkpoint from: {IU_CKPT_PATH}")
         ckpt = torch.load(IU_CKPT_PATH, map_location=DEVICE)
-        mt_state = ckpt.get("model_state", ckpt)  
+        mt_state = ckpt.get("model_state", ckpt)
 
         enc_state_from_iu = {
             k.replace("encoder.", ""): v
@@ -110,64 +113,31 @@ def main():
         nih_enc_state = model.encoder.state_dict()
         nih_enc_state.update(enc_state_from_iu)
         model.encoder.load_state_dict(nih_enc_state)
-        print("[TRANSFER] Encoder initialized from IU model.")
+        print("[EVAL] Encoder initialized from IU checkpoint.")
+
+        cls_state_from_iu = {
+            k.replace("cls_head.", ""): v
+            for k, v in mt_state.items()
+            if k.startswith("cls_head.")
+        }
+        if cls_state_from_iu:
+            model.cls_head.load_state_dict(cls_state_from_iu, strict=False)
+            print("[EVAL] Classification head initialized from IU checkpoint.")
+        else:
+            print(
+                "[EVAL] No cls_head.* weights in IU checkpoint; "
+                "using randomly initialised classification head."
+            )
     else:
         print(
-            f"[TRANSFER] IU checkpoint not found at {IU_CKPT_PATH}. "
-            "Training NIH encoder from ImageNet init instead."
+            f"[EVAL] IU checkpoint not found at {IU_CKPT_PATH}. "
+            "Cannot evaluate IU-trained classifier on NIH."
         )
-
-    criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weights)
-
-    params = [
-        {"params": model.encoder.parameters(), "lr": 1e-5},
-        {"params": model.cls_head.parameters(), "lr": 3e-5},
-    ]
-    optimizer = AdamW(params, weight_decay=WEIGHT_DECAY)
-
-    NUM_EPOCHS = 20
-    best_val_auc = 0.0
+        return
 
     os.makedirs("checkpoints", exist_ok=True)
-
-    for epoch in range(1, NUM_EPOCHS + 1):
-        print_epoch_progress(epoch, NUM_EPOCHS)
-
-        model.train()
-        total_loss = 0.0
-
-        for imgs, labels in train_loader:
-            imgs = imgs.to(DEVICE)
-            labels = labels.to(DEVICE)
-
-            optimizer.zero_grad()
-            logits = model(imgs)
-            loss = criterion(logits, labels)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            optimizer.step()
-
-            total_loss += loss.item()
-
-        avg_loss = total_loss / len(train_loader)
-
-        y_true_val, y_prob_val = evaluate_raw(model, val_loader)
-        val_metrics = compute_multilabel_metrics(y_true_val, y_prob_val)
-
-        val_macro = val_metrics["macro_auc"]
-        val_micro = val_metrics["micro_f1"]
-
-        print(
-            f"Epoch {epoch:02d} | "
-            f"train_loss={avg_loss:.4f} | "
-            f"val_macroAUC={val_macro:.4f} | "
-            f"val_microF1={val_micro:.4f}"
-        )
-
-        if val_macro > best_val_auc:
-            best_val_auc = val_macro
-            torch.save(model.state_dict(), "checkpoints/xray_class_weights.best.hdf5")
-            print("  -> New best NIH classifier (from IU) saved.")
+    torch.save(model.state_dict(), "checkpoints/xray_class_weights.best.hdf5")
+    print("[EVAL] Saved model state to checkpoints/xray_class_weights.best.hdf5")
 
     best_model = NIHClassifier(embed_dim=EMBED_DIM, num_labels=NUM_LABELS).to(DEVICE)
     best_model.load_state_dict(
@@ -186,8 +156,10 @@ def main():
             best_micro_f1 = micro_f1
             best_thr = thr
 
-    print(f"\n[THRESHOLD] Best global threshold on val = {best_thr:.2f}, "
-          f"microF1={best_micro_f1:.4f}")
+    print(
+        f"\n[THRESHOLD] Best global threshold on NIH val = {best_thr:.2f}, "
+        f"microF1={best_micro_f1:.4f}"
+    )
 
     y_true_test, y_prob_test = evaluate_raw(best_model, test_loader)
     base_metrics = compute_multilabel_metrics(y_true_test, y_prob_test)
@@ -209,9 +181,10 @@ def main():
         f"label-wise-accuracy={tuned_acc:.4f}"
     )
 
-    print("\nDone. IU model checkpoint is untouched and remains "
-          "your backend for labels + explanation text.")
-    print("This NIH classifier is your transfer-learning & generalizability experiment.")
+    print(
+        "\nEvaluation only: IU multitask model has been validated on NIH "
+        "without any additional training on NIH."
+    )
 
 
 if __name__ == "__main__":
